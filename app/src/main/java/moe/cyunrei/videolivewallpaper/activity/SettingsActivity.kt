@@ -23,7 +23,7 @@ class SettingsActivity : PreferenceActivity() {
         soundPreference.onPreferenceChangeListener =
             OnPreferenceChangeListener { _, newValue ->
                 WallpaperSettings.setSoundEnabled(this, newValue as Boolean)
-                VideoLiveWallpaperService.notifySettingsChanged(this)
+                VideoLiveWallpaperService.notifySettingsChanged(applicationContext)
                 true
             }
 
@@ -33,21 +33,40 @@ class SettingsActivity : PreferenceActivity() {
         loopPreference.onPreferenceChangeListener =
             OnPreferenceChangeListener { _, newValue ->
                 WallpaperSettings.setLoopingEnabled(this, newValue as Boolean)
-                VideoLiveWallpaperService.notifySettingsChanged(this)
+                VideoLiveWallpaperService.notifySettingsChanged(applicationContext)
                 true
             }
 
         val hideIconPreference =
             findPreference(resources.getString(R.string.preference_hide_icon_from_launcher)) as SwitchPreference
         val packageManager = packageManager
-        val componentName = ComponentName(this, MainActivity::class.java)
-        val iconHidden = packageManager.getComponentEnabledSetting(componentName) ==
+        val mainComponent = ComponentName(this, MainActivity::class.java)
+        val launcherAlias = ComponentName(this, LAUNCHER_ALIAS_CLASS)
+
+        // Older versions disabled MainActivity itself, which also broke the
+        // wallpaper settings shortcut. Migrate that state onto LauncherAlias.
+        if (packageManager.getComponentEnabledSetting(mainComponent) ==
+            PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+        ) {
+            packageManager.setComponentEnabledSetting(
+                mainComponent,
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                PackageManager.DONT_KILL_APP
+            )
+            packageManager.setComponentEnabledSetting(
+                launcherAlias,
+                PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                PackageManager.DONT_KILL_APP
+            )
+        }
+
+        val iconHidden = packageManager.getComponentEnabledSetting(launcherAlias) ==
                 PackageManager.COMPONENT_ENABLED_STATE_DISABLED
         hideIconPreference.isChecked = iconHidden
         hideIconPreference.onPreferenceChangeListener =
             OnPreferenceChangeListener { _, newValue ->
                 packageManager.setComponentEnabledSetting(
-                    componentName,
+                    launcherAlias,
                     if (newValue as Boolean) {
                         PackageManager.COMPONENT_ENABLED_STATE_DISABLED
                     } else {
@@ -57,5 +76,10 @@ class SettingsActivity : PreferenceActivity() {
                 )
                 true
             }
+    }
+
+    companion object {
+        private const val LAUNCHER_ALIAS_CLASS =
+            "moe.cyunrei.videolivewallpaper.activity.LauncherAlias"
     }
 }

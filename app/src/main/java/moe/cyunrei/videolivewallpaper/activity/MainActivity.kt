@@ -3,6 +3,7 @@ package moe.cyunrei.videolivewallpaper.activity
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -16,6 +17,7 @@ import androidx.core.content.ContextCompat
 import moe.cyunrei.videolivewallpaper.R
 import moe.cyunrei.videolivewallpaper.service.VideoLiveWallpaperService
 import moe.cyunrei.videolivewallpaper.utils.VideoSourceStore
+import moe.cyunrei.videolivewallpaper.utils.WallpaperSettings
 
 
 class MainActivity : Activity() {
@@ -27,6 +29,11 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.main_activity)
+
+        // Ensure legacy CE storage from older app versions is migrated into
+        // Direct-Boot-accessible DE storage.
+        VideoSourceStore.migrateLegacyStorageAsync(this)
+        WallpaperSettings.migrateLegacyStorageIfNeeded(this)
 
         chooseVideoButton = findViewById(R.id.choose_video_file)
         addPathButton = findViewById(R.id.add_video_file_path)
@@ -80,13 +87,15 @@ class MainActivity : Activity() {
         if (requestCode != REQUEST_STORAGE_PERMISSION) return
         if (isFinishing || isDestroyed) return
 
-        // Show the dialog even when denied: app-private paths and content
-        // URIs can still be imported.
+        // Show the dialog even when denied: app-private paths, remote URLs,
+        // and content URIs can still be imported.
         showAddPathDialog()
     }
 
     private fun showAddPathDialog() {
-        val edit = EditText(this@MainActivity)
+        val edit = EditText(this@MainActivity).apply {
+            isSingleLine = true
+        }
         AlertDialog.Builder(
             this@MainActivity,
             R.style.Theme_VideoLiveWallpaper_Dialog
@@ -110,10 +119,23 @@ class MainActivity : Activity() {
     }
 
     private fun chooseVideo() {
-        Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+        val openDoc = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "video/*"
-        }.also { startActivityForResult(it, REQUEST_VIDEO) }
+        }
+        try {
+            startActivityForResult(openDoc, REQUEST_VIDEO)
+        } catch (_: ActivityNotFoundException) {
+            val getContent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "video/*"
+            }
+            try {
+                startActivityForResult(getContent, REQUEST_VIDEO)
+            } catch (_: ActivityNotFoundException) {
+                Toast.makeText(this, R.string.video_load_failed, Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -148,8 +170,7 @@ class MainActivity : Activity() {
 
     private fun beginImport(): Int {
         importGeneration++
-        chooseVideoButton.isEnabled = false
-        addPathButton.isEnabled = false
+        setActionsEnabled(false)
         Toast.makeText(this, R.string.video_preparing, Toast.LENGTH_SHORT).show()
         return importGeneration
     }
@@ -167,7 +188,7 @@ class MainActivity : Activity() {
         }
 
         // Reload the running wallpaper even if this activity is being recreated.
-        VideoLiveWallpaperService.notifySettingsChanged(this)
+        VideoLiveWallpaperService.notifySettingsChanged(applicationContext)
 
         if (isFinishing || isDestroyed) return
         VideoLiveWallpaperService.setToWallPaper(this)

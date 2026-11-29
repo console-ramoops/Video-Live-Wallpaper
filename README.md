@@ -87,9 +87,9 @@ The system video picker does **not** require a storage permission: the selected 
 
 ## How it works
 
-- **Two processes.** The UI runs in the normal app process; the wallpaper engine runs in the `:wallpaper` process declared in the manifest. Both share the same UID, so app-private files are accessible to both.
-- **Video import.** `VideoSourceStore` copies the selected stream into `noBackupFilesDir/wallpaper_video_<timestamp>`, writes the path to `filesDir/video_live_wallpaper_file_path`, and deletes the previous cached video. Unique file names guarantee the service sees a source change and reloads. Remote URLs are stored unchanged.
-- **Cross-process settings.** Loop and sound flags are stored as small marker files (`play_once`, `unmute`) in `filesDir`, because `SharedPreferences` are not reliably synchronized across processes.
+- **Two processes & Direct Boot.** The UI runs in the normal app process; the wallpaper engine runs in the `:wallpaper` process declared `directBootAware` in the manifest. Both share the same UID and store the cached video and settings in Device-Encrypted (DE) storage so the wallpaper works immediately after a reboot, even before first unlock.
+- **Video import.** `VideoSourceStore` copies and validates the selected video in DE `noBackupFilesDir/wallpaper_video_<timestamp>_<id>`, atomically updates `video_live_wallpaper_file_path`, and cleans up stale cached copies. Unique file names guarantee the service sees a source change and reloads. Remote URLs are stored unchanged.
+- **Cross-process settings.** Loop and sound flags are stored as small marker files (`play_once`, `unmute`) in DE `filesDir`, because `SharedPreferences` are not reliably synchronized across processes.
 - **Reload signal.** The UI sends a package-scoped `moe.cyunrei.videolivewallpaper.SETTINGS_CHANGED` broadcast. The running engine re-reads the source and either applies the new settings or recreates the player.
 - **Playback lifecycle.** A `MediaPlayer` renders into the wallpaper `SurfaceHolder`. The engine pauses when invisible, releases the player when the surface is destroyed, saves/restores the playback position across surface recreation, rewinds on `ACTION_SCREEN_OFF`, pauses under battery saver, and manages audio focus when sound is enabled.
 - **Play-once semantics.** Play-once is tied to the screen-off/on cycle: screen-off rewinds, screen-on plays one pass. Switching apps does not reset the video.
