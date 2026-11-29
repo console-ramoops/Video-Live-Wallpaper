@@ -63,14 +63,16 @@ class VideoLiveWallpaperService : WallpaperService() {
         private var sawVisibilityChange = false
         private var isCompleted = false
         private var isBatterySaverOn = false
+        private var parkedOnLastFrameForBatterySaver = false
 
-        // Set on screen-off so an immediate surface destruction before async
-        // seekTo(0) finishes cannot capture the stale pre-rewind position.
+        // Set when rewinding to frame 0 so an immediate surface destruction
+        // before async seekTo(0) finishes cannot capture a stale position.
         private var pendingRewind = false
+        // Pause as soon as the rewind seek renders frame 0 to the surface.
+        private var pauseOnSeekComplete = false
 
         // Preserved across player releases so a surface destroyed by another
-        // app does not force the video back to the start. Screen-off clears
-        // this state explicitly in rewindToFirstFrame().
+        // app does not force the video back to the start.
         private var resumePositionMs = 0
         private var resumeCompleted = false
 
@@ -80,6 +82,13 @@ class VideoLiveWallpaperService : WallpaperService() {
         private val retryRunnable = Runnable {
             if (!isEngineDestroyed && isSurfaceReady && isSurfaceValid()) {
                 initPlayer()
+            }
+        }
+
+        private val pauseAfterRewindRunnable = Runnable {
+            if (pauseOnSeekComplete && !shouldPlayNow()) {
+                pauseOnSeekComplete = false
+                pausePlayback()
             }
         }
 
@@ -127,10 +136,15 @@ class VideoLiveWallpaperService : WallpaperService() {
                     when (intent.action) {
                         ACTION_SETTINGS_CHANGED -> applySettings()
                         Intent.ACTION_SCREEN_OFF -> {
-                            // Rewind while the screen is off so the first frame
-                            // is ready as soon as the wallpaper is shown again.
-                            pausePlayback()
-                            rewindToFirstFrame()
+                            if (isBatterySaverPaused()) {
+                                // Stay parked on the last frame while low power mode is on.
+                                pausePlayback()
+                                mediaPlayer?.takeIf { isPrepared }?.let { parkOnLastFrameForBatterySaver(it) }
+                            } else {
+                                // Rewind while the screen is off so the first frame
+                                // is ready as soon as the wallpaper is shown again.
+                                rewindToFirstFrameAndPause()
+                            }
                         }
 
                         Intent.ACTION_SCREEN_ON,
@@ -145,7 +159,9 @@ class VideoLiveWallpaperService : WallpaperService() {
                                 false
                             }
                             if (isBatterySaverPaused()) {
+                                cancelPendingPauseAfterRewind()
                                 pausePlayback()
+                                mediaPlayer?.takeIf { isPrepared }?.let { parkOnLastFrameForBatterySaver(it) }
                             } else if (shouldPlayNow()) {
                                 ensurePlaybackActive()
                             }
@@ -172,8 +188,7 @@ class VideoLiveWallpaperService : WallpaperService() {
 
         private fun isBatterySaverPaused(): Boolean = !isPreview && isBatterySaverOn
 
-        private fun shouldPlayNow(): Boolean =
-            isEngineVisible() && (isPreview || isScreenInteractive()) && !isBatterySaverPaused()
+        private fun shouldPlayNow(): Boolean = isEngineVisible() && !isBatterySaverPaused()
 
         private fun isSurfaceValid(): Boolean = surfaceHolder.surface?.isValid == true
 
@@ -302,6 +317,7 @@ class VideoLiveWallpaperService : WallpaperService() {
         private fun initPlayer() {
             if (isEngineDestroyed) return
             mainHandler.removeCallbacks(retryRunnable)
+            cancelPendingPauseAfterRewind()
             releasePlayer(captureState = true)
 
             readValidVideoPathAsync { validPath ->
@@ -339,18 +355,32 @@ class VideoLiveWallpaperService : WallpaperService() {
                     )
                     applyPlayerSettings(player, allowRequestFocus = false)
 
+                    player.setOnSeekCompleteListener { seeked ->
+                        if (seeked === mediaPlayer && !isEngineDestroyed && pauseOnSeekComplete) {
+                            cancelPendingPauseAfterRewind()
+                            if (!shouldPlayNow()) {
+                                pausePlayback()
+                            }
+                        }
+                    }
+
                     player.setOnPreparedListener { prepared ->
                         if (prepared === mediaPlayer && !isEngineDestroyed) {
                             isPrepared = true
                             retryCount = 0
                             applyPlayerSettings(prepared, allowRequestFocus = false)
+
+                            if (isBatterySaverPaused()) {
+                                parkOnLastFrameForBatterySaver(prepared)
+                                return@setOnPreparedListener
+                            }
+
+                            parkedOnLastFrameForBatterySaver = false
                             val restoredSeek = restorePlaybackState(prepared)
                             if (shouldPlayNow() && !isCompleted) {
                                 startPlayback()
-                            } else if (!restoredSeek) {
-                                // Render frame 0 so paused or battery-saver states
-                                // never show a solid black wallpaper.
-                                seekPlayer(prepared, 0, exact = false)
+                            } else if (!restoredSeek && isEngineVisible()) {
+                                seekToFirstFrame(prepared)
                             }
                         }
                     }
@@ -422,20 +452,33 @@ class VideoLiveWallpaperService : WallpaperService() {
 
             if (visible) {
                 if (isBatterySaverPaused()) {
-                    // Ensure at least a paused frame is loaded if the player was released/failed.
-                    if (mediaPlayer == null && !isLoading && isSurfaceReady && isSurfaceValid()) {
-                        retryCount = 0
-                        initPlayer()
+                    val player = mediaPlayer
+                    if (player == null) {
+                        if (!isLoading && isSurfaceReady && isSurfaceValid()) {
+                            retryCount = 0
+                            initPlayer()
+                        }
+                    } else if (isPrepared && !parkedOnLastFrameForBatterySaver) {
+                        parkOnLastFrameForBatterySaver(player)
                     }
-                } else if (isPreview || isScreenInteractive()) {
+                } else {
                     ensurePlaybackActive()
                 }
             } else {
-                pausePlayback()
-                // Fallback for devices that do not deliver ACTION_SCREEN_OFF
-                // before hiding the wallpaper.
-                if (!isScreenInteractive()) {
-                    rewindToFirstFrame()
+                if (isBatterySaverPaused()) {
+                    cancelPendingPauseAfterRewind()
+                    pausePlayback()
+                    return
+                }
+
+                val looping = WallpaperSettings.isLoopingEnabled(this@VideoLiveWallpaperService)
+                val interruptedPlayOnce = !looping && !isCompleted
+                if (interruptedPlayOnce || !isScreenInteractive()) {
+                    // Rewind immediately while the CPU and decoder are awake so frame 0
+                    // replaces the interrupted frame on the surface before the next wake.
+                    rewindToFirstFrameAndPause()
+                } else {
+                    pausePlayback()
                 }
             }
         }
@@ -443,9 +486,14 @@ class VideoLiveWallpaperService : WallpaperService() {
         private fun onScreenWakeOrUnlock() {
             if (!isEngineVisible()) return
             if (isBatterySaverPaused()) {
-                if (mediaPlayer == null && !isLoading && isSurfaceReady && isSurfaceValid()) {
-                    retryCount = 0
-                    initPlayer()
+                val player = mediaPlayer
+                if (player == null) {
+                    if (!isLoading && isSurfaceReady && isSurfaceValid()) {
+                        retryCount = 0
+                        initPlayer()
+                    }
+                } else if (isPrepared && !parkedOnLastFrameForBatterySaver) {
+                    parkOnLastFrameForBatterySaver(player)
                 }
                 return
             }
@@ -479,18 +527,83 @@ class VideoLiveWallpaperService : WallpaperService() {
         }
 
         /**
-         * Moves playback back to the first frame. Called as soon as the screen
-         * turns off so waking the device starts from the beginning.
+         * Rewinds playback to the first frame and pauses once frame 0 has been
+         * rendered to the surface, preventing a stale interrupted frame from
+         * flashing when the wallpaper becomes visible again.
          */
-        private fun rewindToFirstFrame() {
+        private fun rewindToFirstFrameAndPause() {
+            val alreadyRewound = pendingRewind
             pendingRewind = true
             clearResumeState()
+            abandonAudioFocus()
 
             val player = mediaPlayer ?: return
             if (!isPrepared) return
 
+            val wasPlaying = try {
+                player.isPlaying
+            } catch (_: IllegalStateException) {
+                false
+            }
+
+            if (alreadyRewound && !wasPlaying && !isCompleted && !parkedOnLastFrameForBatterySaver) {
+                return
+            }
+
             isCompleted = false
-            seekPlayer(player, 0, exact = false)
+            parkedOnLastFrameForBatterySaver = false
+
+            // Mute immediately so keeping the player briefly active during seek
+            // can never emit an audio blip.
+            try {
+                player.setVolume(0.0f, 0.0f)
+            } catch (_: IllegalStateException) {
+            }
+
+            if (wasPlaying) {
+                // Keep the decoder active while seeking to keyframe 0 so frame 0 is
+                // pushed straight to the surface, then pause in OnSeekCompleteListener.
+                pauseOnSeekComplete = true
+                mainHandler.removeCallbacks(pauseAfterRewindRunnable)
+                mainHandler.postDelayed(pauseAfterRewindRunnable, REWIND_PAUSE_FALLBACK_MS)
+                seekToFirstFrame(player)
+            } else {
+                cancelPendingPauseAfterRewind()
+                seekToFirstFrame(player)
+            }
+        }
+
+        private fun cancelPendingPauseAfterRewind() {
+            pauseOnSeekComplete = false
+            mainHandler.removeCallbacks(pauseAfterRewindRunnable)
+        }
+
+        private fun parkOnLastFrameForBatterySaver(player: MediaPlayer) {
+            parkedOnLastFrameForBatterySaver = true
+            seekToLastFrame(player)
+        }
+
+        private fun seekToFirstFrame(player: MediaPlayer) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    player.seekTo(0L, MediaPlayer.SEEK_PREVIOUS_SYNC)
+                } else {
+                    player.seekTo(0)
+                }
+            } catch (e: IllegalStateException) {
+                Log.e(TAG, "Failed to rewind video to the first frame", e)
+            }
+        }
+
+        private fun seekToLastFrame(player: MediaPlayer): Boolean {
+            val duration = try {
+                player.duration
+            } catch (_: IllegalStateException) {
+                -1
+            }
+            if (duration <= 0) return false
+            seekPlayer(player, (duration - 1).coerceAtLeast(0), exact = true)
+            return true
         }
 
         /**
@@ -499,7 +612,7 @@ class VideoLiveWallpaperService : WallpaperService() {
          * another app is open) continues instead of restarting.
          */
         private fun capturePlaybackState() {
-            if (pendingRewind) {
+            if (pendingRewind || parkedOnLastFrameForBatterySaver) {
                 clearResumeState()
                 return
             }
@@ -537,16 +650,7 @@ class VideoLiveWallpaperService : WallpaperService() {
             if (resumeCompleted && !player.isLooping) {
                 // The video already finished: show its last frame and stay put.
                 isCompleted = true
-                val duration = try {
-                    player.duration
-                } catch (_: IllegalStateException) {
-                    -1
-                }
-                if (duration > 0) {
-                    seekPlayer(player, (duration - 1).coerceAtLeast(0), exact = true)
-                    return true
-                }
-                return false
+                return seekToLastFrame(player)
             }
 
             if (resumePositionMs > 0) {
@@ -579,6 +683,7 @@ class VideoLiveWallpaperService : WallpaperService() {
             isSurfaceReady = false
             loadGeneration++
             isLoading = false
+            cancelPendingPauseAfterRewind()
             mainHandler.removeCallbacks(retryRunnable)
             releasePlayer(captureState = true)
             super.onSurfaceDestroyed(holder)
@@ -589,6 +694,7 @@ class VideoLiveWallpaperService : WallpaperService() {
             isSurfaceReady = false
             loadGeneration++
             isLoading = false
+            cancelPendingPauseAfterRewind()
             mainHandler.removeCallbacksAndMessages(null)
             ioExecutor.shutdownNow()
             releasePlayer(captureState = false)
@@ -632,7 +738,9 @@ class VideoLiveWallpaperService : WallpaperService() {
                 if (!isPrepared) return@readValidVideoPathAsync
 
                 applyPlayerSettings(player, allowRequestFocus = shouldPlayNow() && !isCompleted)
-                if (shouldPlayNow()) {
+                if (isBatterySaverPaused()) {
+                    parkOnLastFrameForBatterySaver(player)
+                } else if (shouldPlayNow()) {
                     startPlayback()
                 }
             }
@@ -655,7 +763,7 @@ class VideoLiveWallpaperService : WallpaperService() {
             val activePlayer = player ?: return
             val soundEnabled = WallpaperSettings.isSoundEnabled(this@VideoLiveWallpaperService)
 
-            val shouldUnmute = if (soundEnabled && isEngineVisible() && !isCompleted) {
+            val shouldUnmute = if (soundEnabled && isEngineVisible() && !isCompleted && !isBatterySaverPaused()) {
                 hasAudioFocus || (allowRequestFocus && requestAudioFocus())
             } else {
                 if (!soundEnabled) abandonAudioFocus()
@@ -709,7 +817,13 @@ class VideoLiveWallpaperService : WallpaperService() {
             val player = mediaPlayer ?: return
             if (!isPrepared) return
 
-            if (isCompleted) {
+            cancelPendingPauseAfterRewind()
+
+            if (parkedOnLastFrameForBatterySaver) {
+                parkedOnLastFrameForBatterySaver = false
+                isCompleted = false
+                seekToFirstFrame(player)
+            } else if (isCompleted) {
                 val looping = try {
                     player.isLooping
                 } catch (_: IllegalStateException) {
@@ -717,7 +831,7 @@ class VideoLiveWallpaperService : WallpaperService() {
                 }
                 if (!looping) return
                 isCompleted = false
-                seekPlayer(player, 0, exact = false)
+                seekToFirstFrame(player)
             }
 
             updatePlayerVolume(player, allowRequestFocus = true)
@@ -752,14 +866,17 @@ class VideoLiveWallpaperService : WallpaperService() {
             if (captureState) {
                 capturePlaybackState()
             }
+            cancelPendingPauseAfterRewind()
             abandonAudioFocus()
             isPrepared = false
             isCompleted = false
+            parkedOnLastFrameForBatterySaver = false
             attachedSurface = null
             val player = mediaPlayer
             mediaPlayer = null
             if (player != null) {
                 runCatching { player.setOnPreparedListener(null) }
+                runCatching { player.setOnSeekCompleteListener(null) }
                 runCatching { player.setOnCompletionListener(null) }
                 runCatching { player.setOnErrorListener(null) }
                 runCatching { player.setOnInfoListener(null) }
@@ -784,6 +901,7 @@ class VideoLiveWallpaperService : WallpaperService() {
             "moe.cyunrei.videolivewallpaper.SETTINGS_CHANGED"
 
         private val RETRY_DELAYS_MS = longArrayOf(500L, 1500L, 3000L, 5000L, 10000L, 15000L)
+        private const val REWIND_PAUSE_FALLBACK_MS = 250L
 
         fun notifySettingsChanged(context: Context) {
             val appContext = context.applicationContext ?: context
